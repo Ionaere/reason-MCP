@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ import mido
 from mcp.server.fastmcp import FastMCP, Image
 
 from . import listening
+from . import scan as scanning
 from . import protocol as P
 from .link import SurfaceLink, find_port
 from .songfile import Song
@@ -27,10 +29,14 @@ from .songfile import Song
 mcp = FastMCP(
     "reason",
     instructions=(
-        "Controls Reason 13 via its Remote control-surface API. The 'main' surface follows the "
-        "selected track/device (transport + that device's parameters); the 'mixer' surface is locked "
-        "to the Master Section (main mixer). Call reason_status first. list_controls shows the "
-        "parameters available right now; names are Reason remotable item names."
+        "Controls Reason (Reason Studios) and reads its songs. ALWAYS start with reason_status, before the first answer "
+        "about a song: it also returns a full scan of the open song (signal path to the speakers, every mixer channel "
+        "with all devices and their knob positions, loops, clips, automation, controllers). Do this without being asked, "
+        "as soon as the user mentions a song or project, and call scan_song again when a result carries a 'song_note' "
+        "(another song was opened or the file was saved again). The scan shows the last save. "
+        "The 'main' surface follows the selected track/device (transport + that device's parameters); the 'mixer' "
+        "surface is locked to the Master Section (main mixer). list_controls shows the parameters available right now; "
+        "names are Reason remotable item names."
     ),
 )
 
@@ -200,8 +206,10 @@ def _nudge(link, item, steps):
 
 
 @mcp.tool()
-def reason_status() -> dict:
-    """Connection state, current track/device, tempo, position and transport toggles."""
+def reason_status(scan: bool = True) -> dict:
+    """Connection state, current track/device, tempo, position, transport toggles, plus a full scan of the open
+    song (see scan_song). Call this first. scan=False leaves the song out; an unchanged song is not repeated
+    within half an hour (call scan_song() if you have not seen it)."""
     out = {}
     for label, link in SURFACES.items():
         try:
@@ -221,7 +229,18 @@ def reason_status() -> dict:
     if out["mixer"].get("connected"):
         scope = MIXER.get(SCOPE_SLOT_MIXER)
         out["mixer_locked_to_master_section"] = bool(scope and scope.enabled and scope.text)
-    return out
+    if out["main"].get("connected"):
+        fresh = "song_note" not in _song_note({}) and time.time() - _scanned.get("when", 0) < 1800
+        if not scan or fresh:
+            out["song"] = "already scanned; call scan_song() if you have not seen the result"
+        else:
+            try:
+                out["song"] = _scan().overview()
+            except Exception as e:
+                item = MAIN.find("Document Name")
+                _scanned.update(name=item.text if item else None, file=None, when=0)
+                out["song"] = f"not readable: {e}. A new song has to be saved once before it can be scanned."
+    return _song_note(out)
 
 
 @mcp.tool()
@@ -267,7 +286,7 @@ def set_control(name: str, value: float | None = None, number: float | None = No
         _settled(link, item.key, t0)
     else:
         raise ValueError("give value (0..1) or number")
-    return _describe(link.get(item.key))
+    return _song_note(_describe(link.get(item.key)))
 
 
 @mcp.tool()
@@ -457,7 +476,7 @@ def select_track(direction: str = "", name: str = "", occurrence: int = 1, max_s
 
     def done(text, **extra):
         link.request_dump()
-        return {"track": text, "device_scope": _scope_name(link.get(SCOPE_SLOT_MAIN).text), **extra}
+        return _song_note({"track": text, "device_scope": _scope_name(link.get(SCOPE_SLOT_MAIN).text), **extra})
 
     if direction:
         item = _require(link, "Target Next Track" if direction == "next" else "Target Previous Track")
@@ -552,7 +571,7 @@ def mixer_overview() -> dict:
         if row:
             channels.append({"channel": n, **row})
     master = link.find("Master Level")
-    return {"channels": channels, "master_level": master.text if master else None}
+    return _song_note({"channels": channels, "master_level": master.text if master else None})
 
 
 @mcp.tool()
@@ -603,7 +622,14 @@ def _find_song(path):
     roots = [Path(p).expanduser() for p in os.environ.get("REASON_MCP_SONGS", "").split(os.pathsep) if p]
     roots += [Path.home() / f for f in SONG_FOLDERS]
     hits = []
-    for root in roots:
+    if sys.platform == "darwin":  # Spotlight knows every file at once
+        try:
+            q = path.replace("\\", "\\\\").replace('"', '\\"')
+            found = subprocess.run(["mdfind", f'kMDItemFSName == "{q}"c'], capture_output=True, text=True, timeout=8).stdout
+            hits = [Path(f) for f in found.splitlines() if "/.Trash/" not in f and Path(f).is_file()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for root in roots if not hits else []:
         for folder, subs, files in os.walk(root):
             if len(Path(folder).relative_to(root).parts) >= 4:
                 subs[:] = []
@@ -612,6 +638,50 @@ def _find_song(path):
     if not hits:
         raise ValueError(f"'{path}' not found in {[str(r) for r in roots]}; give its full path")
     return max(hits, key=lambda f: f.stat().st_mtime)
+
+
+_scanned = {}  # the song most recently handed out by a scan: name, file, stamp, when
+
+
+def _scan(path=""):
+    """Fresh scan object; the module is reloaded so that it can be improved without restarting the server."""
+    file = _find_song(path)
+    result = importlib.reload(scanning).Scan(file)
+    item = MAIN.find("Document Name")
+    _scanned.update(name=item.text if item else None, file=file, stamp=result.stamp, when=time.time())
+    return result
+
+
+def _song_note(out):
+    """Tells the client when its picture of the song is out of date."""
+    item = MAIN.find("Document Name")
+    name = item.text if item else None
+    if not name:
+        return out
+    try:
+        if name != _scanned.get("name"):
+            out["song_note"] = f"'{name}' is open and was not scanned yet: call scan_song()"
+        elif _scanned.get("file") and _scanned["file"].stat().st_mtime != _scanned["stamp"]:
+            out["song_note"] = "the song was saved again since the scan: call scan_song()"
+    except OSError:
+        pass
+    return out
+
+
+@mcp.tool(structured_output=False)
+def scan_song(device: str = "", path: str = "") -> str:
+    """Read the WHOLE song in about a second, without touching Reason: signal path to the speakers, every mixer
+    channel with its level and all devices feeding it, knob positions, loops and samples, clips and automation by
+    bar, controllers, switched-off and unconnected devices, track order. Call it at the start of any work on a
+    song (reason_status does it too) and again after the user saved or opened another song.
+
+    It reads the saved file, so changes since the last save are missing; for those use get_control/list_controls.
+    device: name or #number for every knob of one device, or of the whole chain behind a mixer channel;
+            'all' for everything at full length.
+    path: file name or full path; empty = the song open in Reason.
+    """
+    result = _scan(path)
+    return result.details(device) if device else result.overview()
 
 
 def _match_device(song, wanted):

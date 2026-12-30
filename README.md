@@ -7,6 +7,8 @@ Control **Reason** (Reason Studios) from Claude or any other MCP client.
 > This fork adds:
 >
 > * **macOS**: IAC Driver ports, an install script, used with Reason 14.1 on Apple silicon
+> * **`scan_song`**: the whole song at once when work on it starts: signal path to the speakers, every mixer channel with its
+>   devices and knob positions, loops, clips and automation by bar, controllers. Reads the saved file, usually in well under a second
 > * **`song_structure`**: reads the whole rack from a saved `.reason` file (devices, cables, buses, tracks, controller mappings)
 > * **`listen`** (macOS, experimental): records Reason's own sound and returns measurements and a spectrum picture
 > * **`select_track` by name** that jumps straight to the track, also when several tracks share a name
@@ -41,6 +43,7 @@ can set "Filter Freq" to exactly 600 Hz or "Tempo" to 140 BPM.
 | `select_track`, `track` | Next/previous track or by name (uses the order in the saved song); mute/solo/monitor/next patch |
 | `mixer_overview`, `mixer_set`, `mixer_bank` | Main mixer (banks of 8 channels from the Remote Base Channel) |
 | `listen`, `listen_result` | macOS: plays a range of bars, records Reason's own sound (ScreenCaptureKit, no audio driver), returns measurements and a spectrum picture. **Experimental** |
+| `scan_song` | The whole last saved song in one report; `device=` gives every knob of one device or of a channel's whole chain. `reason_status` runs it automatically at the start and after another song was opened or saved |
 | `song_structure` | Read-only view of the last saved `.reason` file: devices, cables, buses, tracks, controller mappings |
 | `play_notes` | Play notes into the selected track |
 | `catalog` | Offline list of mappable parameters per device |
@@ -215,7 +218,11 @@ What we learned while building this:
 * Third-party Rack Extensions without a bundled map have no mapped parameters.
 * A full state dump of a large device takes ~10 s because of the 104-byte budget, and the first mixer read over 20 s.
 * `song_structure` and `select_track` by name use the last **saved** song. Save after adding or renaming tracks.
-* The `.reason` format is not documented; `song_structure` only reads it and may fail on other versions.
+* The `.reason` format is not documented; `scan_song` and `song_structure` only read it and may fail on other versions
+  (checked with 184 songs saved by Reason 13.3, 14.0 and 14.1, up to 4 GB).
+* `scan_song` shows knob positions of Rack Extensions, MClass EQ, Dr. REX, RV7000, ECF-42, DDL-1 and LM6. Other built-in
+  devices are listed without knobs (read those live with `list_controls`), and VST settings stay private to the plug-in.
+  For loops loaded from your own folders the file only gives the folder and the number of slices.
 * On Windows notes only reach the selected track when `Claude MCP` is the Master Keyboard (Reason allows one).
 * `listen` measures sound; it does not judge music. The key guess is rough, above all with percussive material.
 

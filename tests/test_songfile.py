@@ -20,7 +20,7 @@ def dev(i, name, kind, pad=0):
               + ch(b"BODY", b"\x55" * pad), b"DEVI")
 
 
-def build(tmp_path, gap):
+def build(tmp_path, gap, index=False):
     devices = dev(0, "Hardware Interface", S.HARDWARE) + dev(4078, "Master Section", S.MASTER) + dev(1, "KICK", S.MIX) \
         + dev(2, "Loop", "Dr.REX Loop Player", 300_001) + dev(3, "Echo", "The Echo", 300_000) + dev(4, "Spare", "RV7000 Reverb")
     cn = lambda a, ap, b, bp: ch(b"CNCT", b"\xbc\x02\x01\0\0\0" + struct.pack(">5I", b, bp, a, ap, 1))
@@ -35,9 +35,23 @@ def build(tmp_path, gap):
     pages = [song[i:i + S.PAGE].ljust(S.PAGE, b"\0") for i in range(0, len(song), S.PAGE)]
     junk = [bytes([200 + i]) * S.PAGE for i in range(3)]
     order = junk + pages[:1] + (junk if gap else []) + pages[1:]
+    head = b"X15_FILE" + struct.pack(">I", S.PAGE)
+    if index:  # pages scattered over the file, an outdated copy in front, and the list that names the right ones
+        old = pages[0].replace(b"KICK", b"PAST")
+        order = [old] + junk[:1] + pages[::-1] + junk[1:]
+        where = [len(order) - 3 - i for i in range(len(pages))]
+        lists = [[0] + where[1:], where]
+        root = lambda chain: (b"\xff" * 8 + struct.pack(f">IIQQ{len(chain)}Q", 1, 1, len(song), len(chain), *chain) + b"\xc0\xca\xc0\x1a").ljust(S.PAGE, b"\xfe")
+        order += [root(c) for c in lists]
+        head += struct.pack(">IQQHQQH", 36, 6, len(order) - 1, 0, 5, len(order) - 2, 0)
     f = tmp_path / "t.reason"
-    f.write_bytes((b"X15_FILE" + struct.pack(">I", S.PAGE)).ljust(S.HEADER, b"\0") + b"".join(order))
+    f.write_bytes(head.ljust(S.HEADER, b"\0") + b"".join(order))
     return f
+
+
+def test_page_index_names_the_last_save(tmp_path):
+    song = S.Song(build(tmp_path, False, index=True))
+    assert song.copies == 1 and song.devices[1]["name"] == "KICK" and len(song.tracks) == 1 and len(song.cables) == 2
 
 
 @pytest.mark.parametrize("gap", [False, True])
@@ -62,3 +76,30 @@ def test_rejects_other_files(tmp_path):
     f.write_bytes(b"X15_FILE" + struct.pack(">I", S.PAGE) + b"\0" * (S.PAGE * 2))
     with pytest.raises(S.SongError):
         S.Song(f)
+
+
+def parm(small, big=()):
+    return b"\xbc\x01\x01\0\0" + bytes([len(small)]) + b"".join(bytes(x) for x in small) \
+        + bytes([len(big)]) + b"".join(bytes([i]) + struct.pack(">I", v) for i, v in big)
+
+
+def test_scan_reads_knobs_and_loops(tmp_path):
+    from reason_mcp import scan, server
+    eq = parm([(2, 0), (5, 1), (6, 33), (7, 0), (8, 0), (11, 0)], [(1, 291)])
+    device = {"raw_type": "MClass High Definition Equalizer", "data": {"patch PARM": eq, "PARM": parm([(0, 2)])}}
+    ks = scan.knobs(device)
+    assert ks["Power"] == "off" and ks["Param 1"] == "on" and ks["Param 1 Freq"] == "240 Hz" and ks["Param 1 Gain"] == "+9.4 dB"
+    slot = lambda name, tail: b"REX \xff\xff\xff\xff\0\0\0\0\xbc\x01\0\0\0" + ps(name) + b"\0\x01" + tail
+    loaded = b"\x01\xbc\x04\x01\0\0\x01" + struct.pack(">2I", 94, 82)
+    assert scan._files({"patch BODY": slot("Kit 10", loaded) + slot("Other", b"\0" * 14)}) == ["Kit 10 (82 slices)", "empty"]
+    rack = {"raw_type": "x", "data": {"patch BODY": b'<?xml version="1.0"?><Value property="Dry-Wet"  type="number" >\r\n 0.25\r\n </Value>'}}
+    assert scan.knobs(rack) == {"Dry-Wet": "0.25"}
+    assert scan.fader_db(733) == "≈ 0.0 dB" and scan.fader_db(0) == "silent"
+
+    f = build(tmp_path, True)
+    text = server.scan_song(path=str(f))
+    assert "126 BPM" in text and "Loop [Dr.REX] #2" in text and "Spare #4" in text
+    assert "Filter Freq ← MIDI Mix" in server.scan_song(device="kick", path=str(f))
+    assert "Echo" in server.scan_song(device="all", path=str(f))
+    with pytest.raises(ValueError):
+        server.scan_song(device="nothing", path=str(f))

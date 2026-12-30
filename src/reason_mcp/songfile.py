@@ -1,9 +1,11 @@
 """Read-only parser for saved .reason songs: devices, cables, routing, tracks, controller mappings.
 
-The layout was worked out from Reason 14 songs (it is undocumented). A file is a 52-byte header plus
-256 KiB pages; the song itself is an IFF tree (FORM/CAT/LIST) that starts on one page and continues on
-a later run of pages. The continuation is found by checking which run makes the whole tree parse, so
-a layout this module does not understand raises SongError instead of returning wrong data.
+The layout was worked out from Reason 13 and 14 songs (it is undocumented). A file is a 52-byte header
+plus 256 KiB pages. The header names two index pages with a revision number each; the higher revision is
+the last save. An index page lists the pages of every stream, and the stream that starts with FORM X15S is
+the song itself, an IFF tree (FORM/CAT/LIST). Without a usable index the pages are found by checking which
+run makes the whole tree parse. A layout this module does not understand raises SongError instead of
+returning wrong data.
 """
 
 import mmap
@@ -58,33 +60,73 @@ def _pstr(b, o):
     return b[o + 4:o + 4 + n].decode("utf-8", "replace"), o + 4 + n
 
 
+def _indexed_streams(m):
+    """Song streams named by the page index, last save first."""
+    pages = (len(m) - HEADER) // PAGE
+    roots = sorted((struct.unpack_from(">2Q", m, o) for o in (16, 34)), reverse=True)
+    for revision, page in roots:
+        if not revision or page >= pages:
+            continue
+        o = HEADER + page * PAGE
+        end = o + PAGE
+        streams, o = _u32(m, o + 8), o + 12
+        for _ in range(min(streams, 4096)):
+            if o + 20 > end:
+                break
+            _, size, count = struct.unpack_from(">I2Q", m, o)
+            o += 20
+            if o + 8 * count + 4 > end or count > pages:
+                break
+            chain = struct.unpack_from(f">{count}Q", m, o)
+            o += 8 * count + 4
+            if not chain or max(chain) >= pages:
+                continue
+            at = HEADER + chain[0] * PAGE
+            if m[at:at + 4] == b"FORM" and m[at + 8:at + 12] == b"X15S":
+                length = _u32(m, at + 4) + 8
+                yield b"".join(m[HEADER + q * PAGE:HEADER + (q + 1) * PAGE] for q in chain)[:length], length
+                break
+
+
 def _song_stream(path):
+    """(song bytes, start of the device list, number of candidates)."""
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
         if m[:8] != b"X15_FILE" or _u32(m, 8) != PAGE:
             raise SongError("not a Reason song in the known format")
-        pages = (len(m) - HEADER) // PAGE
-        found, at = [], m.find(b"X15S")
-        while at >= 0:
-            start = at - 8
-            if start >= HEADER and m[start:start + 4] == b"FORM":
-                size = _u32(m, start + 4) + 8
-                page, off = divmod(start - HEADER, PAGE)
-                need = (off + size + PAGE - 1) // PAGE
-                first = m[start:HEADER + (page + 1) * PAGE]
-                runs = [page + 1] + [q for q in range(pages - 1, 0, -1) if q != page + 1]
-                for q in runs:
-                    s = first + m[HEADER + q * PAGE:HEADER + min(pages, q + need) * PAGE]
-                    d = s.find(b"DEVL") - 8
-                    if d < 0:
-                        continue
-                    # Cheap test first: the chunk that crosses the page border must line up.
-                    if _parses(s, d, d + 8 + _u32(s, d + 4)):
-                        found.append((s[:size], d))
-                        break
-            at = m.find(b"X15S", at + 4)
+        for s, length in _indexed_streams(m):
+            d = s.find(b"DEVL") - 8
+            if len(s) == length and d >= 0 and _parses(s, d, length):
+                return s, d, 1
+        return _search_stream(m)
+
+
+def _search_stream(m):
+    pages = (len(m) - HEADER) // PAGE
+    found, at = [], m.find(b"X15S")
+    while at >= 0:
+        start = at - 8
+        if start >= HEADER and m[start:start + 4] == b"FORM":
+            size = _u32(m, start + 4) + 8
+            page, off = divmod(start - HEADER, PAGE)
+            need = (off + size + PAGE - 1) // PAGE
+            first = m[start:HEADER + (page + 1) * PAGE]
+            runs = [page + 1] + [q for q in range(pages - 1, 0, -1) if q != page + 1]
+            for q in runs:
+                s = first + m[HEADER + q * PAGE:HEADER + min(pages, q + need) * PAGE]
+                d = s.find(b"DEVL") - 8
+                if d < 0:
+                    continue
+                # Everything up to the end of the song must line up, not only the device list.
+                if len(s) >= size and _parses(s, d, size):
+                    found.append((s[:size], d))
+                    break
+        at = m.find(b"X15S", at + 4)
     if not found:
         raise SongError("could not assemble the song data; the format may be newer than this parser")
     return found[-1][0], found[-1][1], len(found)
+
+
+CLIPS = {b"SAUT": "automation", b"SPTN": "pattern/loop", b"SNTE": "notes", b"SAUD": "audio"}
 
 
 class Song:
@@ -136,14 +178,22 @@ class Song:
                 self.info[key] = val
 
     def _read_device(self, b, o, e):
-        for t, _, co, ce in _chunks(b, o, e):
+        device, data = None, {}
+        for t, k, co, ce in _chunks(b, o, e):
             if t == b"DESC":
                 d = b[co:ce]
                 ident = _u32(d, 6)
                 name, p = _pstr(d, 10)
                 kind, _ = _pstr(d, p + 9)
-                self.devices[ident] = {"id": ident, "name": name, "type": self._type_name(kind), "raw_type": kind}
-                return
+                device = {"id": ident, "name": name, "type": self._type_name(kind), "raw_type": kind}
+            elif k == b"PTCH":
+                for t2, _, a, c in _chunks(b, co, ce):
+                    data["patch " + t2.decode("latin1")] = b[a:c]
+            elif k is None:
+                data[t.decode("latin1")] = b[co:ce]
+        if device:
+            device["data"] = data  # raw settings; see scan.py
+            self.devices[device["id"]] = device
 
     @staticmethod
     def _type_name(kind):
@@ -168,7 +218,7 @@ class Song:
     def _read_tracks(self, b, o, e):
         for _, kind, co, ce in _chunks(b, o, e):
             if kind == b"TRFM":
-                ident, clips, lanes = None, 0, 0
+                ident, clips, lanes, automated = None, [], 0, []
                 for t, k, to, te in _chunks(b, co, ce):
                     if t == b"TRDC":
                         ident = _u32(b, to + 9)
@@ -176,11 +226,41 @@ class Song:
                         for _, lk, lo, le in _chunks(b, to, te):
                             if lk == b"LANF":
                                 lanes += 1
-                                clips += sum(1 for _, ck, cs, cx in _chunks(b, lo, le) if ck == b"LCCT"
-                                             for _, x, _, _ in _chunks(b, cs, cx) if x == b"LCFM")
-                self.tracks.append({"device_id": ident, "lanes": lanes, "clips": clips})
+                                for x, ck, xo, xe in _chunks(b, lo, le):
+                                    if x == b"LASC" and xe - xo == 11:  # a parameter lane (note lanes have 9 bytes)
+                                        automated.append(b[xo + 1])
+                                    elif ck == b"LCCT":
+                                        clips += self._read_clips(b, xo, xe)
+                self.tracks.append({"device_id": ident, "lanes": lanes, "clips": len(clips), "automated": automated,
+                                    "placed": clips})
             elif kind is not None:
                 self._read_tracks(b, co, ce)
+
+    def _read_clips(self, b, o, e):
+        """[(kind, start, length)] in ticks; 15360 ticks are one quarter note."""
+        out = []
+        for _, k, co, ce in _chunks(b, o, e):
+            if k != b"LCFM":
+                continue
+            for _, k2, so, se in _chunks(b, co, ce):
+                for _, k3, fo, fe in _chunks(b, so, se) if k2 is not None else ():
+                    if k3 is None:
+                        continue
+                    what, start, length = "clip", 0, 0
+                    for t, _, xo, xe in _chunks(b, fo, fe):
+                        if t == b"SNIC" and xe - xo >= 13:
+                            start, length = _u32(b, xo + 5), _u32(b, xo + 9)
+                        what = CLIPS.get(t, what)
+                    out.append((what, start, length))
+        return out
+
+    def bar(self, ticks):
+        """Bar number of a tick position (songs with one time signature)."""
+        try:
+            top, bottom = map(int, (self.info.get("SONGSIGNATURE") or "4/4").split("/"))
+        except ValueError:
+            top, bottom = 4, 4
+        return ticks / (15360 * 4 * top / bottom) + 1
 
     # -- views ------------------------------------------------------------------------------
 
