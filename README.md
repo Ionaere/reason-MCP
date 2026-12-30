@@ -48,10 +48,21 @@ can set "Filter Freq" to exactly 600 Hz or "Tempo" to 140 BPM.
 Parameter changes made while Reason is recording (with automation recording enabled) are written as automation. Notes
 are recorded too, so the agent can record parts and filter sweeps into a song.
 
-### What Remote cannot do
+### Devices, loops and clips: together with screen control
 
-Remote cannot **create or delete devices**, load patches by name, or edit clips. For device creation there is an
-experimental UI-automation helper in `scripts/` (see below).
+Reason's Remote API has no commands for creating devices, choosing loops or samples, or editing clips, so the tools
+above cannot do these on their own. **An agent that can also control the screen can**, and the two work well together:
+screen control makes the change, the MCP tools find the track, set the exact values and check the result.
+
+Done this way with Claude (computer use, macOS, Reason 14.1):
+
+* added effect devices and set them up
+* created automation tracks for existing devices
+* swapped loops in Dr. OctoRex and samples in Redrum
+* drew automation and deleted clips
+
+Screen control comes from your MCP client, not from this server. Reason's windows may flicker while it works. For
+clients without it there is an experimental Windows helper in `scripts/` (see below).
 
 ## Requirements
 
@@ -172,7 +183,7 @@ python -m pytest tests
 The tests run the real Lua codec in Lua 5.1 (via `lupa`). Missing globals and per-call limits are set up the way
 Reason sets them. On top of that, a full simulation goes MCP tool → SysEx → codec → fake Remote engine → state.
 
-## Experimental: creating devices via UI automation
+## Experimental: creating devices via UI automation (Windows)
 
 Remote cannot create devices, so `scripts/ui.ps1` drives Reason's window directly with screenshots, clicks and
 keystrokes. The device palette works this way: search, then **drag** the device into the sequencer. Double-clicking
