@@ -1,6 +1,16 @@
-# reason-mcp
+# reason-mcp (macOS fork)
 
-Control **Reason 13** (Reason Studios) from Claude or any other MCP client.
+Control **Reason** (Reason Studios) from Claude or any other MCP client.
+
+> This is a fork of [igBerroteran/reason-MCP](https://github.com/igBerroteran/reason-MCP) by Igor Berroteran, who
+> designed and wrote the MCP server, the Remote codec and the maps. The original targets Windows and Reason 13.
+> This fork adds:
+>
+> * **macOS**: IAC Driver ports, an install script, used with Reason 14.1 on Apple silicon
+> * **`song_structure`**: reads the whole rack from a saved `.reason` file (devices, cables, buses, tracks, controller mappings)
+> * **`listen`** (macOS, experimental): records Reason's own sound and returns measurements and a spectrum picture
+> * **`select_track` by name** that jumps straight to the track, also when several tracks share a name
+> * complete mixer reads: the server asks the codec how much is still queued instead of guessing from silence
 
 reason-mcp has two parts that talk to each other. One is an MCP server written in Python. The other is a custom
 **Remote** control-surface codec that runs inside Reason. Remote is the official API that hardware controllers
@@ -9,8 +19,8 @@ reason-mcp has two parts that talk to each other. One is an MCP server written i
 ```
 Claude ──MCP (stdio)──> reason_mcp (Python)
                            │ SysEx  F0 7D 43 4D …          ▲ item state: remotable name,
-                           ▼ (loopMIDI virtual ports)      │ value, text shown by Reason
-                    Reason 13 ── Lua codec "Claude MCP" ───┘
+                           ▼ (virtual MIDI ports)         │ value, text shown by Reason
+                    Reason    ── Lua codec "Claude MCP" ───┘
                                  + remote maps (141 device scopes)
 ```
 
@@ -28,8 +38,10 @@ can set "Filter Freq" to exactly 600 Hz or "Tempo" to 140 BPM.
 | `press_control`, `nudge_control` | Buttons and delta (jog) controls |
 | `transport` | play, stop, record, loop, click, undo, redo, tap tempo, all notes off, … |
 | `set_tempo`, `locate`, `set_loop` | Exact tempo (incl. decimals), go to bar, loop locators |
-| `select_track`, `track` | Next/previous track or by name; mute/solo/monitor/next patch |
+| `select_track`, `track` | Next/previous track or by name (uses the order in the saved song); mute/solo/monitor/next patch |
 | `mixer_overview`, `mixer_set`, `mixer_bank` | Main mixer (banks of 8 channels from the Remote Base Channel) |
+| `listen`, `listen_result` | macOS: plays a range of bars, records Reason's own sound (ScreenCaptureKit, no audio driver), returns measurements and a spectrum picture. **Experimental** |
+| `song_structure` | Read-only view of the last saved `.reason` file: devices, cables, buses, tracks, controller mappings |
 | `play_notes` | Play notes into the selected track |
 | `catalog` | Offline list of mappable parameters per device |
 
@@ -43,18 +55,19 @@ experimental UI-automation helper in `scripts/` (see below).
 
 ## Requirements
 
-* Windows 10/11 with Reason 13 (Reason 12 probably works; untested)
+* macOS 13+ with Reason 14.1, or Windows 10/11 with Reason 13 (the original target; this fork has not been tested on Windows)
 * Python ≥ 3.10
-* [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) for virtual MIDI ports (`winget install TobiasErichsen.loopMIDI`)
+* Virtual MIDI ports: the built-in IAC Driver on macOS, [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) on Windows (`winget install TobiasErichsen.loopMIDI`)
 * An MCP client (Claude Code, Claude Desktop, …)
-
-macOS should work with IAC Driver ports instead of loopMIDI; the install script knows the macOS Remote folder, but this is untested.
 
 ## Setup
 
 ### 1. Virtual MIDI ports
 
-In loopMIDI create four ports with exactly these names (loopMIDI does not allow `>` in names):
+macOS: open *Audio MIDI Setup → Window → Show MIDI Studio → IAC Driver*, tick *Device is online* and add the four ports below.
+Keep the default port `Bus 1` too: notes go through it.
+
+Windows: create the four ports in loopMIDI (it does not allow `>` in names).
 
 ```
 Claude to Reason
@@ -67,8 +80,19 @@ You can use other names; see *Configuration*.
 
 ### 2. Install the package and the Remote codec
 
+macOS (needs [uv](https://docs.astral.sh/uv/)). Installs to `~/reason-mcp`, adds the surface to Reason and the server to Claude Desktop
+(your old Claude settings are backed up); step 4 is then already done:
+
 ```bash
-git clone https://github.com/igBerroteran/reason-MCP.git
+git clone https://github.com/Ionaere/reason-MCP.git
+cd reason-MCP
+bash install.sh
+```
+
+Windows:
+
+```bash
+git clone https://github.com/Ionaere/reason-MCP.git
 cd reason-MCP
 pip install -e .
 python tools/install_remote.py      # copies codec + maps to %APPDATA%\Propellerhead Software\Remote
@@ -85,9 +109,11 @@ Restart Reason afterwards. Reason only reads codecs at start-up.
 | Claude | MCP | `Claude to Reason` | `Reason to Claude` |
 | Claude | MCP Mixer | `Claude to Reason Mixer` | `Reason to Claude Mixer` |
 
-* Tick **Master Keyboard** for `Claude MCP` if the agent should play/record notes.
+* Notes on macOS: tick `Bus 1` under *Easy MIDI Inputs*. Your own keyboard can then stay the Master Keyboard.
+* Notes on Windows: tick **Master Keyboard** for `Claude MCP`.
 * Under *Easy MIDI Inputs*, untick the two `Reason to Claude…` ports. They carry Reason's own output.
-* *Options → Surface Locking*: lock `Claude MCP Mixer` to **Master Section**. The lock is saved in the song.
+* *Options → Surface Locking*: lock `Claude MCP Mixer` to **Master Section**. The lock is saved in the song,
+  so set it once in your template. Without it the mixer tools see nothing.
 
 ### 4. Register the MCP server
 
@@ -109,6 +135,13 @@ Then ask the agent for `reason_status`.
 
 Port names can be overridden with environment variables:
 `REASON_MCP_OUT`, `REASON_MCP_IN`, `REASON_MCP_MIXER_OUT`, `REASON_MCP_MIXER_IN`.
+
+`REASON_MCP_NOTES` is the MIDI port for notes (default `Bus 1` on macOS; empty = through the control surface).
+`REASON_MCP_RECORDINGS` is the folder for `listen` recordings (default `~/reason-mcp/recordings`).
+
+`listen` needs *System Settings → Privacy & Security → Screen & System Audio Recording*. Depending on how the server is
+started, the entry is called `python3.12` or carries the name of your MCP client. macOS has one switch for screen and
+sound: `listen` only takes Reason's sound, but anything else run by the same Python could then record the screen too.
 
 ## Regenerating the codec and maps
 
@@ -169,8 +202,11 @@ What we learned while building this:
 * The real range of a parameter is not exposed by Remote. `set_control(number=…)` searches against the displayed
   text and assumes it grows with the value.
 * Third-party Rack Extensions without a bundled map have no mapped parameters.
-* A full state dump of a large device takes ~10 s because of the 104-byte budget.
-* Notes only reach the selected track when `Claude MCP` is the Master Keyboard (Reason allows one).
+* A full state dump of a large device takes ~10 s because of the 104-byte budget, and the first mixer read over 20 s.
+* `song_structure` and `select_track` by name use the last **saved** song. Save after adding or renaming tracks.
+* The `.reason` format is not documented; `song_structure` only reads it and may fail on other versions.
+* On Windows notes only reach the selected track when `Claude MCP` is the Master Keyboard (Reason allows one).
+* `listen` measures sound; it does not judge music. The key guess is rough, above all with percussive material.
 
 ## Disclaimer
 
@@ -180,4 +216,4 @@ Reason code.
 
 ## License
 
-MIT
+MIT. Original work © 2026 Igor Berroteran, see [LICENSE](LICENSE).

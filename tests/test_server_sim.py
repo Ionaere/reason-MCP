@@ -106,6 +106,13 @@ def reason(monkeypatch):
     link.inp = object()
     monkeypatch.setattr(server, "MAIN", link)
     monkeypatch.setitem(server.SURFACES, "main", link)
+    mixer = SurfaceLink("mixer", "x", "y")
+
+    def no_ports():
+        raise ConnectionError("no MIDI ports in tests")
+
+    monkeypatch.setattr(mixer, "connect", no_ports)
+    monkeypatch.setitem(server.SURFACES, "mixer", mixer)
     monkeypatch.setattr(link, "request_dump", lambda settle=0: None)
     monkeypatch.setattr(link, "wait_quiet", lambda quiet=0, timeout=0: None)
     return fake
@@ -144,3 +151,64 @@ def test_play_notes_sends_on_and_off(reason):
     server.play_notes([{"note": "C4", "start": 0, "length": 0.01}], bpm=6000)
     kinds = [(m.type, m.note) for m in reason.notes]
     assert ("note_on", 60) in kinds and ("note_off", 60) in kinds
+
+
+class _TrackLink:
+    """Reason's track list: a delta moves the selection, and it stops at both ends."""
+
+    def __init__(self, tracks, at):
+        self.tracks, self.i = tracks, at
+
+    def find(self, name, enabled_only=True):
+        from types import SimpleNamespace as NS
+        return NS(text=self.tracks[self.i], kind=server.P.KIND_DELTA, slot=15, name=name, key="D15")
+
+    def send_input(self, kind, slot, value):
+        self.i = max(0, min(len(self.tracks) - 1, self.i + value))
+
+    def wait_for(self, predicate, timeout=0):
+        return predicate(self)
+
+    def wait_idle(self):
+        return True
+
+    def request_dump(self):
+        pass
+
+    def get(self, key):
+        from types import SimpleNamespace as NS
+        return NS(text="")
+
+
+TRACKS = ["Transport", "Kick", "Audio", "Audio", "Filter", "Bassy 2", "Bassy", "Verb", "Verb", "Last"]
+
+
+@pytest.fixture()
+def tracks(monkeypatch):
+    link = _TrackLink(list(TRACKS), 4)
+    monkeypatch.setattr(server, "_surface", lambda name: link)
+    monkeypatch.setattr(server, "_saved_track_names", lambda: list(TRACKS))
+    return link
+
+
+@pytest.mark.parametrize("target", ["Kick", "Bassy 2", "Last", "Bassy", "Filter"])
+def test_select_track_by_name(tracks, target):
+    assert server.select_track(name=target)["track"] == target
+    assert tracks.i == TRACKS.index(target)
+
+
+def test_select_track_occurrence(tracks):
+    server.select_track(name="Verb", occurrence=2)
+    assert tracks.i == 8
+    with pytest.raises(ValueError):
+        server.select_track(name="Verb", occurrence=3)
+
+
+def test_select_track_after_unsaved_changes(tracks):
+    tracks.tracks.insert(1, "New one")
+    assert server.select_track(name="Bassy 2")["track"] == "Bassy 2"
+    assert server.select_track(name="New one")["track"] == "New one"
+
+
+def test_wait_idle_uses_the_codec_queue(reason):
+    assert server.MAIN.wait_idle(timeout=2) is True

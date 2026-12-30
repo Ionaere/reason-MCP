@@ -5,17 +5,24 @@ connected through loopMIDI ports. Everything goes through the official Remote AP
 stable across Reason updates and needs no patching of Reason itself.
 """
 
+import importlib
 import json
 import os
 import re
+import sys
+import threading
 import time
+from collections import Counter
 from importlib import resources
+from pathlib import Path
 
 import mido
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 
+from . import listening
 from . import protocol as P
-from .link import SurfaceLink
+from .link import SurfaceLink, find_port
+from .songfile import Song
 
 mcp = FastMCP(
     "reason",
@@ -38,6 +45,25 @@ MIXER = SurfaceLink(
     os.environ.get("REASON_MCP_MIXER_IN", "Reason to Claude Mixer"),
 )
 SURFACES = {"main": MAIN, "mixer": MIXER}
+# Notes go to a plain MIDI port that Reason listens to under "Easy MIDI Inputs", so no
+# control surface has to be the Master Keyboard. Set REASON_MCP_NOTES="" to use the surface.
+NOTES_PORT = os.environ.get("REASON_MCP_NOTES", "Bus 1" if sys.platform == "darwin" else "")
+_notes_out = None
+
+
+def _notes_send():
+    """Function that sends one note message, plus the name of the port used."""
+    global _notes_out
+    if not NOTES_PORT:
+        MAIN.connect()
+        return MAIN.send, MAIN.out_name
+    if _notes_out is None:
+        names = mido.get_output_names()
+        port = find_port(names, NOTES_PORT)
+        if port is None:
+            raise ValueError(f"MIDI port '{NOTES_PORT}' for notes not found. Outputs: {names}")
+        _notes_out = mido.open_output(port)
+    return _notes_out.send, NOTES_PORT
 
 CATALOG = json.loads(resources.files(__package__).joinpath("catalog.json").read_text(encoding="utf-8"))
 SCOPE_SLOT_MAIN = f"T{CATALOG['document_text_slot_scope']}"
@@ -61,6 +87,8 @@ def _surface(name):
     link.connect()
     if not link.items:
         link.request_dump()
+    elif time.monotonic() - link.last_rx < 0.6:
+        link.wait_idle()  # a dump is still coming in: do not answer from half of it
     return link
 
 
@@ -133,7 +161,9 @@ def _seek_number(link, item, target, tolerance=None, iterations=10):
             raise ValueError(f"'{item.name}' shows no number ({state.text!r}); use set_control with a 0..1 value")
         return raw, shown, state.text
 
-    tol = 0.5 if tolerance is None else tolerance
+    if tolerance is None:
+        tolerance = 0.1 if "dB" in (item.text or "") else 0.5
+    tol = tolerance
     a, b = probe(4096), probe(12288)
     best = min((a, b), key=lambda p: abs(p[1] - target))
     for _ in range(iterations):
@@ -176,8 +206,7 @@ def reason_status() -> dict:
     for label, link in SURFACES.items():
         try:
             link.connect()
-            if not link.items:
-                link.request_dump()
+            _surface(label)
             out[label] = {"connected": True, "codec_answered": link.pong is not None, "items_reported": len(link.items)}
         except ConnectionError as e:
             out[label] = {"connected": False, "error": str(e)}
@@ -304,6 +333,13 @@ def transport(action: str) -> dict:
     name = TRANSPORT.get(action)
     if name is None:
         raise ValueError(f"unknown action; choose from {sorted(TRANSPORT)}")
+    if action in ("stop", "play") and MAIN.connected and MAIN.find(name) is not None:
+        # At once: do not wait for a quiet surface while the song plays.
+        t0 = time.monotonic()
+        item = MAIN.find(name)
+        _press(MAIN, item)
+        MAIN.wait_item(item.key, t0, timeout=0.6)
+        return _describe(MAIN.get(item.key))
     if action in ("rewind", "fast_forward"):
         link = _surface("main")
         item = _require(link, name)
@@ -385,45 +421,95 @@ def set_loop(left_bar: int, right_bar: int, enabled: bool | None = None) -> dict
 # --------------------------------------------------------------------------------------------
 
 
+def _track_name(link):
+    """Current track name. The delta item follows the selection at once; 'Target Track Name' lags."""
+    delta = link.find("Target Track (Delta)")
+    if delta is not None and delta.text:
+        return delta.text
+    return _require(link, "Target Track Name").text
+
+
+def _move_track(link, delta, steps):
+    """Move the track selection and return the new name once Reason has reported it."""
+    before = _track_name(link)
+    _nudge(link, delta, steps)
+    # Every selected track re-maps the whole surface, so the report can take around a second.
+    link.wait_for(lambda s: _track_name(s) != before, timeout=1.0)
+    link.wait_idle()
+    return _track_name(link)
+
+
+def _saved_track_names():
+    """Track names in sequencer order from the last save of the open song ([] if not readable)."""
+    try:
+        song = Song(_find_song(""))
+        return [song.label(t["device_id"]).rsplit(" [", 1)[0] for t in song.tracks]
+    except Exception:
+        return []
+
+
 @mcp.tool()
-def select_track(direction: str = "", name: str = "", max_steps: int = 128) -> dict:
-    """Select the target track: direction 'next'/'prev', or search by (partial) track name.
+def select_track(direction: str = "", name: str = "", occurrence: int = 1, max_steps: int = 128) -> dict:
+    """Select the target track: direction 'next'/'prev', or by track name (exact, else partial).
+    occurrence: which one to take when several tracks share the name (1 = the topmost).
     The main surface then follows the selected track's device."""
     link = _surface("main")
+
+    def done(text, **extra):
+        link.request_dump()
+        return {"track": text, "device_scope": _scope_name(link.get(SCOPE_SLOT_MAIN).text), **extra}
+
     if direction:
         item = _require(link, "Target Next Track" if direction == "next" else "Target Previous Track")
+        before = _track_name(link)
         _press(link, item)
-        time.sleep(0.15)
-        link.request_dump()
-        return {"track": (link.find("Target Track Name") or item).text, "device_scope": _scope_name(link.get(SCOPE_SLOT_MAIN).text)}
+        link.wait_for(lambda s: _track_name(s) != before, timeout=1.0)
+        link.wait_idle()
+        return done(_track_name(link))
     if not name:
         raise ValueError("give direction or name")
-    wanted = name.lower()
-    track = _require(link, "Target Track Name")
-    if wanted in track.text.lower():
-        return {"track": track.text}
-    # Walk to the top, then down through every track once.
-    delta = link.find("Target Track (Delta)")
-    seen = []
-    for step in ("prev", "next"):
-        for _ in range(max_steps):
-            before = link.find("Target Track Name").text
-            t0 = time.monotonic()
-            if delta is not None and delta.kind == P.KIND_DELTA:
-                _nudge(link, delta, -1 if step == "prev" else 1)
-            else:
-                _press(link, _require(link, "Target Previous Track" if step == "prev" else "Target Next Track"))
-            current = _settled(link, track.key, t0)
-            text = current.text if current else before
-            if step == "next":
-                seen.append(text)
-                if wanted in text.lower():
-                    time.sleep(0.1)
-                    link.request_dump()
-                    return {"track": text, "device_scope": _scope_name(link.get(SCOPE_SLOT_MAIN).text)}
-            if text == before:
-                break
-    raise ValueError(f"no track matching '{name}'. Tracks seen: {seen}")
+    delta = _require(link, "Target Track (Delta)")
+    wanted = name.lower().strip()
+    names = _saved_track_names()
+    plain = [n.lower().strip() for n in names]
+    hits = [i for i, n in enumerate(plain) if n == wanted] or [i for i, n in enumerate(plain) if wanted in n]
+    top = -(max(len(names), max_steps) + 100)
+
+    if hits:
+        if not 1 <= occurrence <= len(hits):
+            raise ValueError(f"'{name}' matches {len(hits)} track(s): {[names[i] for i in hits]}")
+        index = hits[occurrence - 1]
+        # The list has a fixed top, so going there and jumping by the index needs no searching.
+        _move_track(link, delta, top)
+        text = _move_track(link, delta, index) if index else _track_name(link)
+        extra = {"same_match": [names[i] for i in hits]} if len(hits) > 1 else {}
+        if index == 0 or text.lower().strip() == plain[index]:
+            return done(text, **extra)
+        # Tracks were added or removed since the last save: look close by.
+        position = index
+        for offset in (n for k in range(1, 9) for n in (k, -k)):
+            if index + offset < 0:
+                continue
+            text = _move_track(link, delta, index + offset - position)
+            position = index + offset
+            if text.lower().strip() == plain[index]:
+                return done(text, **extra)
+    # Not in the saved song (new or renamed track): read the list from the top.
+    text = _move_track(link, delta, top)
+    seen, unchanged, found = [text], 0, 0
+    deadline = time.monotonic() + 45
+    for _ in range(max_steps):
+        if wanted in text.lower() and unchanged == 0:
+            found += 1
+            if found == occurrence:
+                return done(text)
+        previous, text = text, _move_track(link, delta, 1)
+        unchanged = unchanged + 1 if text == previous else 0
+        if unchanged >= 3 or time.monotonic() > deadline:
+            break
+        if not unchanged:
+            seen.append(text)
+    raise ValueError(f"no track matching '{name}'. Save the song and try again. Tracks seen: {seen}")
 
 
 @mcp.tool()
@@ -486,10 +572,177 @@ def mixer_bank(direction: str) -> dict:
     link = _surface("mixer")
     name = "Next 8 Remote Base Channel" if direction == "next" else "Previous 8 Remote Base Channel"
     item = link.find(name) or _require(link, "Next Remote Base Channel" if direction == "next" else "Previous Remote Base Channel")
+    t0 = time.monotonic()
     _press(link, item)
+    link.wait_for(lambda s: s.last_rx > t0, timeout=1.0)
     time.sleep(0.15)
-    link.request_dump()
+    link.wait_idle()
     return mixer_overview()
+
+
+# --------------------------------------------------------------------------------------------
+# Saved song file (read-only): the whole rack, which Remote cannot show
+# --------------------------------------------------------------------------------------------
+
+SONG_FOLDERS = ("Downloads", "Documents", "Desktop", "Music")
+
+
+def _find_song(path):
+    if path and ("/" in path or os.sep in path):
+        found = Path(path).expanduser()
+        if not found.is_file():
+            raise ValueError(f"no such file: {found}")
+        return found
+    if not path:
+        item = _surface("main").find("Document Name")
+        if item is None or not item.text:
+            raise ValueError("Reason reports no song name; give the path of the .reason file")
+        path = item.text
+    if not path.lower().endswith(".reason"):
+        path += ".reason"
+    roots = [Path(p).expanduser() for p in os.environ.get("REASON_MCP_SONGS", "").split(os.pathsep) if p]
+    roots += [Path.home() / f for f in SONG_FOLDERS]
+    hits = []
+    for root in roots:
+        for folder, subs, files in os.walk(root):
+            if len(Path(folder).relative_to(root).parts) >= 4:
+                subs[:] = []
+            subs[:] = [d for d in subs if not d.startswith(".") and not d.endswith(".app")]
+            hits += [Path(folder) / f for f in files if f.lower() == path.lower()]
+    if not hits:
+        raise ValueError(f"'{path}' not found in {[str(r) for r in roots]}; give its full path")
+    return max(hits, key=lambda f: f.stat().st_mtime)
+
+
+def _match_device(song, wanted):
+    if wanted.lstrip("#").isdigit() and int(wanted.lstrip("#")) in song.devices:
+        return int(wanted.lstrip("#"))
+    w = wanted.lower().strip()
+    exact = [i for i, d in song.devices.items() if d["name"].lower().strip() == w]
+    hits = exact or [i for i, d in song.devices.items() if w in d["name"].lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise ValueError(f"no device named '{wanted}' in the file")
+    raise ValueError(f"several devices match; use the number: {[song.label(i) for i in hits[:30]]}")
+
+
+@mcp.tool()
+def song_structure(view: str = "overview", device: str = "", contains: str = "", path: str = "") -> dict:
+    """Read the whole song from its saved .reason file: every device, cable, bus, track and controller
+    mapping. Read-only; shows the LAST SAVE, so ask the user to save first.
+
+    view: 'overview' (counts, channels and their buses, cleanup candidates), 'devices', 'tracks',
+          'chain' (everything feeding the mixer channel given in `device`, with its cables),
+          'device' (cables and controller mappings of `device`), 'cables', 'controllers'.
+    device: device name or number (#223). contains: text filter for list views.
+    path: full path or file name; empty = the song open in Reason, looked up by name.
+    """
+    file = _find_song(path)
+    song = Song(file)
+    f = contains.lower()
+    keep = lambda text: f in text.lower()
+    out = {"file": str(file), "saved": time.strftime("%Y-%m-%d %H:%M", time.localtime(file.stat().st_mtime))}
+    if song.copies > 1:
+        out["note"] = f"{song.copies} saved copies inside the file; showing the last one"
+    mapping = lambda m: f"{m['surface']}: {m['control']} -> {song.label(m['device_id'])} {m['parameter']}"
+    cable = lambda c: (f"{song.label(c['from'])} out {c['out']} -> {song.label(c['to'])} in {c['in']}"
+                       + ("" if c["auto"] else " (manual)"))
+    if view == "overview":
+        out.update(
+            tempo=int(song.info.get("SONGTEMPO") or 0) / 1000, reason_version=song.info.get("PROGRAMVERSION"),
+            devices=len(song.devices), cables=len(song.cables), tracks=len(song.tracks), mappings=len(song.mappings),
+            device_types=dict(Counter(d["type"] for d in song.devices.values()).most_common()),
+            channels=[{"channel": song.label(i), "goes_to": song.label(song.parents[i]) if i in song.parents else None,
+                       "devices_feeding_it": len(song.upstream(i))} for i in song.channels()],
+            not_connected_and_no_track=[song.label(i) for i in song.unused()],
+            receives_signal_but_no_output=[song.label(i) for i in song.no_output()],
+            mapped_controllers=dict(Counter(m["surface"] for m in song.mappings).most_common()),
+        )
+    elif view == "devices":
+        out["devices"] = [t for t in map(song.label, song.devices) if keep(t)]
+    elif view == "tracks":
+        out["tracks"] = [{"track": song.label(t["device_id"]), "lanes": t["lanes"], "clips": t["clips"]}
+                         for t in song.tracks if keep(song.label(t["device_id"]))]
+    elif view == "cables":
+        out["cables"] = [t for t in map(cable, song.cables) if keep(t)]
+    elif view == "controllers":
+        out["mappings"] = [t for t in map(mapping, song.mappings) if keep(t)]
+    elif view in ("chain", "device"):
+        if not device:
+            raise ValueError("give the device name or number")
+        ident = _match_device(song, device)
+        out["device"] = song.label(ident)
+        if ident in song.parents:
+            out["goes_to"] = song.label(song.parents[ident])
+        if view == "device":
+            out.update(song.neighbours(ident))
+            out["mappings"] = [mapping(m) for m in song.mappings if m["device_id"] == ident]
+        else:
+            feeding = song.upstream(ident)
+            members = {ident, *feeding}
+            out["feeding_nearest_first"] = [song.label(i) for i in feeding]
+            out["cables"] = [cable(c) for c in song.cables if c["from"] in members and c["to"] in members]
+    else:
+        raise ValueError("view must be overview, devices, tracks, chain, device, cables or controllers")
+    return out
+
+
+# --------------------------------------------------------------------------------------------
+# Listening (macOS): record Reason's own sound and measure it
+# --------------------------------------------------------------------------------------------
+
+_listen_job = {}
+
+
+def _listen_answer(wait):
+    job = _listen_job
+    deadline = time.monotonic() + wait
+    while not job.get("done") and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if not job:
+        raise ValueError("nothing was recorded yet; call listen first")
+    if not job.get("done"):
+        return json.dumps({"still_recording": job.get("title"), "bar": job.get("bar"), "elapsed_s": job.get("elapsed"),
+                           "next": "call listen_result to get the measurements"})
+    if "error" in job:
+        raise ValueError(job["error"])
+    result = dict(job["result"])
+    picture = result.pop("picture", None)
+    text = json.dumps(result, ensure_ascii=False)
+    return [text, Image(path=picture)] if picture else text
+
+
+@mcp.tool(structured_output=False)
+def listen(from_bar: int | None = None, to_bar: int | None = None, seconds: float = 10, name: str = ""):
+    """Hear the song: plays from_bar up to to_bar, records Reason's sound, stops and returns measurements
+    (peak, loudness, flat-topped peaks, frequency bands, low-end notes, key guess, level per bar) plus a
+    spectrum picture. Without bars it records `seconds` of whatever plays right now.
+    The music is audible to the user, so say so first. To judge one channel, solo it with mixer_set.
+    name: keep this recording under a name (otherwise the last one is overwritten).
+    Long stretches keep recording in the background: call listen_result."""
+    global _listen_job
+    if _listen_job and not _listen_job.get("done"):
+        raise ValueError("still recording; call listen_result")
+    module = importlib.reload(listening)
+    job = _listen_job = {}
+
+    def run():
+        try:
+            module.start(sys.modules[__name__], job, from_bar, to_bar, seconds, name)
+        except Exception as e:
+            job["error"] = str(e)
+        finally:
+            job["done"] = True
+
+    threading.Thread(target=run, daemon=True).start()
+    return _listen_answer(wait=45)
+
+
+@mcp.tool(structured_output=False)
+def listen_result():
+    """Measurements of the last listen call; waits up to 45 s if it is still recording."""
+    return _listen_answer(wait=45)
 
 
 # --------------------------------------------------------------------------------------------
@@ -498,14 +751,15 @@ def mixer_bank(direction: str) -> dict:
 
 
 @mcp.tool()
-def play_notes(notes: list[dict], bpm: float = 120.0, channel: int = 1) -> dict:
-    """Play notes into the selected track (requires 'Claude MCP' to be the Master Keyboard).
+def play_notes(notes: list[dict], bpm: float = 120.0, channel: int = 1, record: bool = False) -> dict:
+    """Play notes live into the track that has Master Keyboard Input in Reason (sent through the
+    'Easy MIDI Inputs' port on macOS). record=True presses Record right before the first note and
+    Stop after the last; switch Precount off first. bpm must equal the song tempo.
 
     notes: [{"note": 60 or "C4", "start": beats, "length": beats, "velocity": 1..127}]
     Blocking; total length is limited to 64 beats.
     """
-    link = MAIN
-    link.connect()
+    send, port = _notes_send()
     beat = 60.0 / bpm
     events = []
     for n in notes:
@@ -517,17 +771,24 @@ def play_notes(notes: list[dict], bpm: float = 120.0, channel: int = 1) -> dict:
     events.sort(key=lambda e: (e[0], e[1]))
     if events and events[-1][0] > 64:
         raise ValueError("longer than 64 beats; split it up")
-    t0 = time.monotonic()
+    recording = False
     try:
+        if record:
+            recording = True
+            link = _surface("main")
+            _press(link, _require(link, "Record"))
+        t0 = time.monotonic()
         for at, _, msg in events:
             delay = t0 + at * beat - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-            link.send(msg)
+            send(msg)
     finally:
         for n in notes:
-            link.send(mido.Message("note_off", note=_note_number(n["note"]), velocity=0, channel=channel - 1))
-    return {"played": len(notes), "seconds": round(time.monotonic() - t0, 2)}
+            send(mido.Message("note_off", note=_note_number(n["note"]), velocity=0, channel=channel - 1))
+        if recording:
+            _press(MAIN, _require(MAIN, "Stop"))
+    return {"played": len(notes), "port": port, "recorded": recording, "seconds": round(time.monotonic() - t0, 2)}
 
 
 NOTE_NAMES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}

@@ -1,5 +1,6 @@
 """SysEx protocol shared with the Claude MCP Remote codec (remote/.../claude_mcp.lua)."""
 
+import re
 from dataclasses import dataclass
 
 HEADER = (0x7D, 0x43, 0x4D)  # non-commercial manufacturer id, 'C', 'M'
@@ -8,8 +9,8 @@ KIND_BUTTON, KIND_VALUE, KIND_DELTA, KIND_TEXT = 0, 1, 2, 3
 KIND_BY_NAME = {"button": KIND_BUTTON, "value": KIND_VALUE, "delta": KIND_DELTA, "text": KIND_TEXT}
 KIND_PREFIX = {KIND_BUTTON: "B", KIND_VALUE: "V", KIND_DELTA: "D", KIND_TEXT: "T"}
 
-CMD_INPUT, CMD_DUMP, CMD_PING = 0x01, 0x02, 0x03
-CMD_STATE, CMD_PONG = 0x10, 0x11
+CMD_INPUT, CMD_DUMP, CMD_PING, CMD_QUEUE = 0x01, 0x02, 0x03, 0x04
+CMD_STATE, CMD_PONG, CMD_INFO = 0x10, 0x11, 0x12
 
 VALUE_MAX = 16383
 MAX_NAME = 48  # codec truncates remotable names to this many characters
@@ -42,6 +43,11 @@ def ping_message():
     return [*HEADER, CMD_PING]
 
 
+def queue_message():
+    """Ask the codec how many item reports are still waiting to be sent."""
+    return [*HEADER, CMD_QUEUE]
+
+
 @dataclass
 class ItemState:
     kind: int
@@ -64,8 +70,13 @@ class Pong:
     texts: int
 
 
+@dataclass
+class Queue:
+    waiting: int
+
+
 def parse(data):
-    """Parse SysEx data bytes (mido strips F0/F7). Returns ItemState, Pong or None."""
+    """Parse SysEx data bytes (mido strips F0/F7). Returns ItemState, Pong, Queue or None."""
     data = list(data)
     if len(data) < 4 or tuple(data[:3]) != HEADER:
         return None
@@ -79,4 +90,7 @@ def parse(data):
         return ItemState(kind, slot, enabled, value, name.decode("ascii", "replace"), text.decode("ascii", "replace"))
     if cmd == CMD_PONG and len(data) >= 12:
         return Pong(*(_join14(data[i], data[i + 1]) for i in range(4, 12, 2)))
+    if cmd == CMD_INFO:
+        m = re.search(rb"dirty=(\d+)", bytes(data[4:]))
+        return Queue(int(m.group(1))) if m else None
     return None

@@ -12,3 +12,8 @@ strings.txt
 *.exe
 *.png.tmp
 screenshots/
+
+# Your own music
+recordings/
+*.reason
+*.wav

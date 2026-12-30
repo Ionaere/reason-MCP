@@ -12,7 +12,12 @@ from . import protocol as P
 def find_port(names, wanted):
     """loopMIDI ports show up as '<name> <n>' on Windows; match case-insensitively by prefix."""
     pattern = re.compile(re.escape(wanted) + r"( \d+)?$", re.I)
-    return next((n for n in names if pattern.match(n)), None)
+    exact = next((n for n in names if pattern.match(n)), None)
+    if exact is not None:
+        return exact
+    # macOS prefixes IAC ports with the (localized) driver name: "IAC Driver <name>".
+    suffix = re.compile(r".*\s" + re.escape(wanted) + r"$", re.I)
+    return next((n for n in names if suffix.match(n)), None)
 
 
 class SurfaceLink:
@@ -25,8 +30,9 @@ class SurfaceLink:
         self.items = {}  # "V12" -> ItemState
         self.item_rx = {}  # "V12" -> monotonic time of last report
         self.pong = None
+        self.queue = None
         self.last_rx = 0.0
-        self._cond = threading.Condition()
+        self._cond = threading.Condition()  # re-entrant: predicates may call find()
 
     # -- connection -------------------------------------------------------------------------
 
@@ -38,7 +44,7 @@ class SurfaceLink:
         if out_port is None or in_port is None:
             raise ConnectionError(
                 f"[{self.label}] MIDI ports not found (want out '{self.out_name}', in '{self.in_name}'). "
-                f"Outputs: {outs}. Inputs: {ins}. Create them in loopMIDI."
+                f"Outputs: {outs}. Inputs: {ins}. Create them in the IAC Driver (macOS) or loopMIDI (Windows)."
             )
         self.out = mido.open_output(out_port)
         self.inp = mido.open_input(in_port, callback=self._on_message)
@@ -67,6 +73,8 @@ class SurfaceLink:
             self.last_rx = time.monotonic()
             if isinstance(parsed, P.Pong):
                 self.pong = parsed
+            elif isinstance(parsed, P.Queue):
+                self.queue = parsed.waiting
             else:
                 self.items[parsed.key] = parsed
                 self.item_rx[parsed.key] = self.last_rx
@@ -91,6 +99,36 @@ class SurfaceLink:
                 return
             time.sleep(quiet / 2)
 
+    def wait_idle(self, timeout=45.0):  # a full mixer dump (~650 reports) takes over 20 s
+        """Wait until the codec has sent everything it had to say.
+
+        Reason delivers reports in small portions with pauses of any length, so silence does not
+        mean the end; the codec's own queue length does.
+        """
+        deadline = time.monotonic() + timeout
+        misses, busy_since = 0, None
+        while time.monotonic() < deadline:
+            with self._cond:
+                self.queue = None
+            self.send_raw(P.queue_message())
+            if self.wait_for(lambda s: s.queue is not None, timeout=1.0):
+                if self.queue == 0:
+                    return True
+                # While the song plays, meters and positions keep a few reports waiting for ever.
+                if self.queue > 40:
+                    busy_since = None
+                elif busy_since is None:
+                    busy_since = time.monotonic()
+                elif time.monotonic() - busy_since > 1.5:
+                    return True
+                time.sleep(0.04)
+            else:
+                misses += 1
+                if misses >= 2:  # no answer: fall back to silence
+                    self.wait_quiet(quiet=1.0, timeout=max(0.0, deadline - time.monotonic()))
+                    return False
+        return False
+
     # -- send -------------------------------------------------------------------------------
 
     def send_raw(self, data):
@@ -111,8 +149,7 @@ class SurfaceLink:
             self.items.clear()
         self.send_raw(P.dump_message())
         self.wait_for(lambda s: len(s.items) > 0, timeout=1.5)
-        # The codec skips disabled items silently, so gaps of a few hundred ms are normal.
-        self.wait_quiet(quiet=0.6, timeout=15.0)
+        self.wait_idle()
         time.sleep(settle / 4)
 
     # -- queries ----------------------------------------------------------------------------
